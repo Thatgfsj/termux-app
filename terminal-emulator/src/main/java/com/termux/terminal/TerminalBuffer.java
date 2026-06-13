@@ -232,8 +232,7 @@ public final class TerminalBuffer {
             cursor[1] -= shiftDownOfTopRow;
             mScreenRows = newRows;
         } else {
-            // --- Reflow Implementation ---
-            // Uses logical line extraction and re-pagination to preserve scrollback history.
+            // Reflow: repaginate logical lines, preserving scrollback history
             reflowResize(newColumns, newRows, newTotalRows, cursor, currentStyle, altScreen);
         }
         // Handle cursor scrolling off screen:
@@ -385,12 +384,7 @@ public final class TerminalBuffer {
 
 
 
-    // ----- Reflow Implementation -----
 
-    /**
-     * Reflow resize: intelligently re-paginates content when column count changes,
-     * preserving scrollback history and cursor position.
-     */
     private void reflowResize(int newColumns, int newRows, int newTotalRows, int[] cursor, long currentStyle, boolean altScreen) {
         TerminalRow[] oldLines = mLines;
         final int oldActiveTranscriptRows = mActiveTranscriptRows;
@@ -401,14 +395,11 @@ public final class TerminalBuffer {
         final int oldCursorRow = cursor[1];
         final int oldCursorCol = cursor[0];
 
-        // --- Phase 1: Extract logical lines with meaningful content widths ---
+        // Merge mLineWrap-connected rows into logical lines
         java.util.ArrayList<LogicalLine> logicalLines = new java.util.ArrayList<>();
         java.util.ArrayList<LogicalLine> blankLines = new java.util.ArrayList<>();
-        int cursorLineIdx = -1;
-        int cursorColOffset = -1;
-
+        int cursorLineIdx = -1, cursorColOffset = -1;
         boolean inLogicalLine = false;
-        int lastEndRow = -1;
 
         for (int externalOldRow = -oldActiveTranscriptRows; externalOldRow < oldScreenRows; externalOldRow++) {
             int internalOldRow = oldScreenFirstRow + externalOldRow;
@@ -431,19 +422,12 @@ public final class TerminalBuffer {
             }
 
             boolean cursorAtThisRow = (externalOldRow == oldCursorRow);
-            int displayWidth;
-            if (oldLine.mLineWrap || cursorAtThisRow) {
-                displayWidth = oldColumns;
-            } else {
-                displayWidth = countDisplayWidth(oldLine, oldColumns, false);
-            }
+            int displayWidth = (oldLine.mLineWrap || cursorAtThisRow) ? oldColumns : countDisplayWidth(oldLine, oldColumns, false);
 
             if (!inLogicalLine) {
                 LogicalLine ll = new LogicalLine();
                 ll.startExternalRow = externalOldRow;
-                ll.endExternalRow = externalOldRow;
                 ll.totalVisualCols = displayWidth;
-                ll.hardBreak = false;
                 logicalLines.add(ll);
                 inLogicalLine = true;
             } else {
@@ -454,18 +438,13 @@ public final class TerminalBuffer {
 
             if (cursorAtThisRow) {
                 cursorLineIdx = logicalLines.size() - 1;
-                cursorColOffset = 0;
+                cursorColOffset = oldCursorCol;
                 for (int r = logicalLines.get(cursorLineIdx).startExternalRow; r < externalOldRow; r++) {
                     int ir = oldScreenFirstRow + r;
                     ir = (ir < 0) ? (oldTotalRows + ir) : (ir % oldTotalRows);
-                    TerminalRow pr = oldLines[ir];
-                    if (pr != null) {
-                        cursorColOffset += oldColumns;
-                    }
+                    if (oldLines[ir] != null) cursorColOffset += oldColumns;
                 }
-                cursorColOffset += oldCursorCol;
             }
-            lastEndRow = externalOldRow;
 
             if (!oldLine.mLineWrap) {
                 if (inLogicalLine) {
@@ -475,62 +454,53 @@ public final class TerminalBuffer {
             }
         }
 
-        if (inLogicalLine && logicalLines.size() > 0) {
+        if (inLogicalLine && logicalLines.size() > 0)
             logicalLines.get(logicalLines.size()-1).hardBreak = true;
-        }
 
-        // Merge blank lines into the logical line list at correct positions
+        // Merge blank lines in position order
         java.util.ArrayList<LogicalLine> allLines = new java.util.ArrayList<>();
         int blankIdx = 0;
         for (int li = 0; li < logicalLines.size(); li++) {
             LogicalLine ll = logicalLines.get(li);
-            while (blankIdx < blankLines.size() && blankLines.get(blankIdx).startExternalRow < ll.startExternalRow) {
-                allLines.add(blankLines.get(blankIdx));
-                blankIdx++;
-            }
+            while (blankIdx < blankLines.size() && blankLines.get(blankIdx).startExternalRow < ll.startExternalRow)
+                allLines.add(blankLines.get(blankIdx++));
             allLines.add(ll);
         }
-        while (blankIdx < blankLines.size()) {
-            allLines.add(blankLines.get(blankIdx));
-            blankIdx++;
-        }
+        while (blankIdx < blankLines.size()) allLines.add(blankLines.get(blankIdx++));
 
-        // --- Phase 2: Calculate flat output row count ---
+        // Count how many rows we need at the new width
         int flatRowCount = 0;
         for (int i = 0; i < allLines.size(); i++) {
             LogicalLine ll = allLines.get(i);
             if (ll.isBlank) {
                 flatRowCount += ll.blankLineHeight;
             } else {
-                int rowsNeeded = (ll.totalVisualCols + newColumns - 1) / newColumns;
-                if (rowsNeeded < 1) rowsNeeded = 1;
+                int rowsNeeded = Math.max(1, (ll.totalVisualCols + newColumns - 1) / newColumns);
                 flatRowCount += rowsNeeded;
             }
         }
 
-        // Allocate flat rows
         int flatSize = Math.max(flatRowCount, newRows + 10);
         TerminalRow[] flatRows = new TerminalRow[flatSize];
         for (int i = 0; i < flatSize; i++)
             flatRows[i] = new TerminalRow(newColumns, currentStyle);
 
-        // --- Phase 3: Write content to flat rows ---
+        // Walk old chars and write into new-width flat rows
         int flatIdx = 0;
-        int cursorNewRow = -1;
-        int cursorNewCol = -1;
+        int cursorNewRow = -1, cursorNewCol = -1;
         boolean cursorPlaced = false;
 
         for (int lineIdx = 0; lineIdx < allLines.size(); lineIdx++) {
             LogicalLine ll = allLines.get(lineIdx);
-
             if (ll.isBlank) {
                 flatIdx += ll.blankLineHeight;
                 continue;
             }
 
             int writeCol = 0;
+            int rowEndExternal = ll.endExternalRow;
 
-            for (int externalOldRow = ll.startExternalRow; externalOldRow <= ll.endExternalRow; externalOldRow++) {
+            for (int externalOldRow = ll.startExternalRow; externalOldRow <= rowEndExternal; externalOldRow++) {
                 int internalOldRow = oldScreenFirstRow + externalOldRow;
                 internalOldRow = (internalOldRow < 0) ? (oldTotalRows + internalOldRow) : (internalOldRow % oldTotalRows);
 
@@ -538,25 +508,14 @@ public final class TerminalBuffer {
                 if (oldLine == null) continue;
 
                 boolean cursorAtThisRow = (externalOldRow == oldCursorRow);
-                boolean rowLineWrap = (externalOldRow < ll.endExternalRow);
-                boolean isLastOldRow = (externalOldRow == ll.endExternalRow);
+                boolean rowLineWrap = (externalOldRow < rowEndExternal);
+                int widthToProcess = (rowLineWrap || cursorAtThisRow) ? oldColumns : countDisplayWidth(oldLine, oldColumns, false);
 
-                int widthToProcess;
-                if (rowLineWrap || cursorAtThisRow) {
-                    widthToProcess = oldColumns;
-                } else {
-                    widthToProcess = countDisplayWidth(oldLine, oldColumns, false);
-                }
-
-                int oldCol = 0;
-                int charIdx = 0;
-                int spaceUsed = oldLine.getSpaceUsed();
-                int colsWritten = 0;
+                int oldCol = 0, charIdx = 0, spaceUsed = oldLine.getSpaceUsed(), colsWritten = 0;
 
                 while (charIdx < spaceUsed && colsWritten < widthToProcess && oldCol < oldColumns) {
                     char c = oldLine.mText[charIdx];
-                    int codePoint;
-                    int charsConsumed;
+                    int codePoint, charsConsumed;
                     if (Character.isHighSurrogate(c) && charIdx + 1 < spaceUsed) {
                         codePoint = Character.toCodePoint(c, oldLine.mText[charIdx + 1]);
                         charsConsumed = 2;
@@ -568,18 +527,14 @@ public final class TerminalBuffer {
                     long style = (w > 0) ? oldLine.getStyle(oldCol) : 0;
 
                     if (w <= 0) {
-                        if (writeCol > 0) {
-                            flatRows[flatIdx].setChar(writeCol - 1, codePoint, style);
-                        }
+                        if (writeCol > 0) flatRows[flatIdx].setChar(writeCol - 1, codePoint, style);
                         charIdx += charsConsumed;
                         continue;
                     }
 
-                    // Handle wrapping at new column width
                     if (writeCol + w > newColumns && writeCol > 0) {
-                        if (rowLineWrap || colsWritten + w < widthToProcess) {
+                        if (rowLineWrap || colsWritten + w < widthToProcess)
                             flatRows[flatIdx].mLineWrap = true;
-                        }
                         flatIdx++;
                         writeCol = 0;
                     }
@@ -593,12 +548,10 @@ public final class TerminalBuffer {
                     flatRows[flatIdx].setChar(writeCol, codePoint, style);
                     colsWritten += w;
 
-                    if (!cursorPlaced && cursorAtThisRow) {
-                        if (oldCol <= oldCursorCol && oldCursorCol < oldCol + w) {
-                            cursorNewRow = flatIdx;
-                            cursorNewCol = writeCol;
-                            cursorPlaced = true;
-                        }
+                    if (!cursorPlaced && cursorAtThisRow && oldCol <= oldCursorCol && oldCursorCol < oldCol + w) {
+                        cursorNewRow = flatIdx;
+                        cursorNewCol = writeCol;
+                        cursorPlaced = true;
                     }
 
                     writeCol += w;
@@ -607,57 +560,36 @@ public final class TerminalBuffer {
                 }
             }
 
-            if (flatIdx < flatRows.length) {
-                flatRows[flatIdx].mLineWrap = false;
-            }
+            if (flatIdx < flatRows.length) flatRows[flatIdx].mLineWrap = false;
             flatIdx++;
         }
 
-        // --- Phase 4: Partition into history + screen ---
+        // Split into history + screen keeping cursor visible
         int effectiveContentRows = flatIdx;
-
         if (effectiveContentRows <= newRows) {
             mActiveTranscriptRows = 0;
             mScreenFirstRow = 0;
-            for (int i = 0; i < effectiveContentRows && i < newTotalRows; i++) {
-                mLines[i] = flatRows[i];
-            }
-            for (int i = effectiveContentRows; i < newRows; i++) {
+            for (int i = 0; i < effectiveContentRows && i < newTotalRows; i++) mLines[i] = flatRows[i];
+            for (int i = effectiveContentRows; i < newRows; i++)
                 if (mLines[i] == null) mLines[i] = new TerminalRow(newColumns, currentStyle);
-            }
         } else {
             int cursorRow = cursorPlaced ? cursorNewRow : effectiveContentRows - 1;
-            int targetScreenRow = Math.min(cursorRow, newRows - 1);
-            int historyRows = cursorRow - targetScreenRow;
-            historyRows = Math.max(0, Math.min(historyRows, effectiveContentRows - newRows));
+            int historyRows = Math.max(0, Math.min(cursorRow - Math.min(cursorRow, newRows - 1), effectiveContentRows - newRows));
             historyRows = Math.min(historyRows, newTotalRows - newRows);
-
-            if (altScreen) {
-                historyRows = 0;
-            }
+            if (altScreen) historyRows = 0;
 
             mActiveTranscriptRows = historyRows;
             mScreenFirstRow = historyRows;
 
-            for (int i = 0; i < historyRows; i++) {
-                mLines[i % newTotalRows] = flatRows[i];
-            }
-            for (int i = 0; i < newRows && (historyRows + i) < flatRows.length; i++) {
+            for (int i = 0; i < historyRows; i++) mLines[i % newTotalRows] = flatRows[i];
+            for (int i = 0; i < newRows && (historyRows + i) < flatRows.length; i++)
                 mLines[(historyRows + i) % newTotalRows] = flatRows[historyRows + i];
-            }
 
-            if (cursorPlaced) {
-                cursorNewRow -= historyRows;
-            }
+            if (cursorPlaced) cursorNewRow -= historyRows;
         }
 
-        if (cursorPlaced) {
-            cursor[0] = cursorNewCol;
-            cursor[1] = cursorNewRow;
-        }
-        if (cursor[0] < 0 || cursor[1] < 0) {
-            cursor[0] = cursor[1] = 0;
-        }
+        if (cursorPlaced) { cursor[0] = cursorNewCol; cursor[1] = cursorNewRow; }
+        if (cursor[0] < 0 || cursor[1] < 0) cursor[0] = cursor[1] = 0;
         if (cursor[1] >= mScreenRows) {
             cursor[1] = mScreenRows - 1;
             if (cursor[0] >= newColumns) cursor[0] = newColumns - 1;
@@ -667,10 +599,7 @@ public final class TerminalBuffer {
     private static int countDisplayWidth(TerminalRow row, int columns, boolean includeTrailingSpaces) {
         if (row == null) return 0;
         if (includeTrailingSpaces) return columns;
-        int cols = 0;
-        int charIdx = 0;
-        int spaceUsed = row.getSpaceUsed();
-        int lastNonSpaceCol = -1;
+        int cols = 0, charIdx = 0, spaceUsed = row.getSpaceUsed(), lastNonSpaceCol = -1;
         while (charIdx < spaceUsed && cols < columns) {
             char c = row.mText[charIdx];
             int codePoint;
@@ -684,29 +613,19 @@ public final class TerminalBuffer {
             int w = WcWidth.width(codePoint);
             if (w > 0) {
                 cols += w;
-                if (codePoint != ' ') {
-                    lastNonSpaceCol = cols;
-                }
+                if (codePoint != ' ') lastNonSpaceCol = cols;
             }
         }
         return (lastNonSpaceCol >= 0) ? lastNonSpaceCol : 0;
     }
 
     private static final class LogicalLine {
-        int startExternalRow;
-        int endExternalRow;
+        int startExternalRow, endExternalRow;
         int totalVisualCols;
-        boolean hardBreak;
-        boolean isBlank;
-        int blankLineHeight;
+        boolean hardBreak, isBlank;
+        int blankLineHeight = 1;
 
-        LogicalLine() {
-            startExternalRow = endExternalRow = 0;
-            totalVisualCols = 0;
-            hardBreak = false;
-            isBlank = false;
-            blankLineHeight = 1;
-        }
+        LogicalLine() {}
     }
 
 }
